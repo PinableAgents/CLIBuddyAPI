@@ -1,3 +1,8 @@
+# Pinable shared local files
+.codegraph/
+Thumbs.db
+[Dd]esktop.ini
+
 # Auth & secrets
 auths/
 data/
@@ -53,3 +58,9 @@ SPEC.md
 *.zip
 server.exe
 .DS_Store
+
+# Environment config templates (not credentials)
+!.env.example
+!.env.sample
+!.env.template
+!.env.dist
