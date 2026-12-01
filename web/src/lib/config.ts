@@ -66,6 +66,14 @@ export const CONFIG_TABS: ConfigTab[] = [
         { name: 'api_key', path: ['api_key'], label: 'API 密钥', kind: 'password', placeholder: '留空 = 不鉴权', hint: '立即生效（含面板自身）' },
         num('package_detail_limit', ['panel', 'package_detail_limit'], '单账号明细默认展示条数', '5', { min: 1, hint: '积分构成页按最早到期展示，其余未用完包聚合' }),
         toggle('update_check', ['panel', 'update_check'], '检查更新', '每 6 小时从 GitHub 读取一次更新日志，有新版本时在面板提醒；关闭后不再联网检查'),
+        {
+          name: 'update_channel', path: ['panel', 'update_channel'], label: '更新通道', kind: 'select',
+          hint: '正式版只追踪正式发版；预发布版同时追踪 alpha / beta / rc 候选版本，可尝鲜新功能并随时切回正式版',
+          options: [
+            { id: 'stable', label: 'stable — 正式版（默认）' },
+            { id: 'prerelease', label: 'prerelease — 预发布版（含 alpha / beta / rc）' },
+          ],
+        },
       ],
     }],
   },
@@ -88,7 +96,7 @@ export const CONFIG_TABS: ConfigTab[] = [
         title: '定时测活',
         fields: [
           toggle('liveness_enabled', ['schedule', 'liveness_enabled'], '定时测活',
-            '每隔一段时间给整个号在限流冷却、熔断中的号发一条最短的真实对话，测通就提前恢复；余额不足、风控、已禁用、暂停选号的号不测，健康的号也不测'),
+            '给 WorkBuddy 冷却、熔断中的号发最短对话；Trae／Qoder 仅测试已保存测活模型且有临时冷却记录的号。人工禁用、暂停、刷新保护与健康账号不测，可能消耗平台额度'),
           num('liveness_minutes', ['schedule', 'liveness_minutes'], '测活间隔（分钟）', '30', { min: 1 }),
         ],
       },
@@ -120,7 +128,11 @@ export const CONFIG_TABS: ConfigTab[] = [
           num('max_rpm', ['pool', 'max_rpm'], '国内版每号每分钟请求数', '0',
             { min: 0, hint: '最近 60 秒内一个号最多接几个请求，到了就换别的号或排队，同在途满；0 = 不限制' }),
           num('max_rpm_global', ['pool', 'max_rpm_global'], '国际版每号每分钟请求数', '0', { min: 0, hint: '同上，只管国际版的号；0 = 不限制' }),
-          duration('in_flight_wait', ['pool', 'in_flight_wait'], '号都满时排队上限', '30s', '能接的号在途都满或每分钟请求数到上限时，请求最多等多久空位；0 = 不等，直接 503'),
+          num('max_tpm', ['pool', 'max_tpm'], '国内版每号每分钟 Token 数', '0',
+            { min: 0, hint: '最近 60 秒内一个 WorkBuddy 账号累计消耗到这么多 Token 就换号或排队（事后按上游真实 usage 记账）；0 = 不限制' }),
+          num('max_tpm_global', ['pool', 'max_tpm_global'], '国际版每号每分钟 Token 数', '0',
+            { min: 0, hint: '同上，只管国际版 WorkBuddy 账号，不回落国内版；0 = 不限制' }),
+          duration('in_flight_wait', ['pool', 'in_flight_wait'], '号都满时排队上限', '30s', '能接的号在途都满、每分钟请求数或每分钟 Token 数到上限时，请求最多等多久空位；0 = 不等，直接 503'),
           num('breaker_threshold', ['pool', 'breaker_threshold'], '连续失败熔断阈值', '3', { min: 1 }),
           duration('breaker_cooldown', ['pool', 'breaker_cooldown'], '熔断基础时长', '30m'),
           duration('breaker_cooldown_max', ['pool', 'breaker_cooldown_max'], '熔断退避上限', '6h'),
@@ -180,7 +192,7 @@ export const CONFIG_TABS: ConfigTab[] = [
       {
         title: '出站请求',
         fields: [
-          { name: 'user_agent', path: ['upstream', 'user_agent'], label: '出站 User-Agent', kind: 'text', placeholder: '留空 = 按账号域对齐官方桌面端（国内版 WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0）', hint: '影响官网积分记录「使用端」显示', restart: true, clearable: true },
+          { name: 'user_agent', path: ['upstream', 'user_agent'], label: '出站 User-Agent', kind: 'text', placeholder: '留空 = 按账号域使用内置的官方桌面端版本', hint: '影响官网积分记录「使用端」显示', restart: true, clearable: true },
           {
             name: 'prompt_mode', path: ['prompt', 'mode'], label: '系统提示词模式', kind: 'select', restart: true,
             options: [

@@ -30,14 +30,17 @@ import (
 	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
 	"github.com/yreidev/workbuddy2api-panel/internal/pool"
 	"github.com/yreidev/workbuddy2api-panel/internal/prompt"
+	"github.com/yreidev/workbuddy2api-panel/internal/providers"
 	"github.com/yreidev/workbuddy2api-panel/internal/reqlog"
 	"github.com/yreidev/workbuddy2api-panel/internal/session"
+	"github.com/yreidev/workbuddy2api-panel/internal/targets"
 	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 	"github.com/yreidev/workbuddy2api-panel/internal/usage"
 )
 
 // Config handler 依赖。
 type Config struct {
+	Providers *providers.Manager
 	Pool      *pool.Pool
 	Upstream  *upstream.Client
 	APIKey    string         // 管理员密钥，空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
@@ -147,6 +150,8 @@ type Handler struct {
 	wafIP wafIPGate
 	// turns 客户端没给会话 id 时的对话轮 ID 分配（session/turns.go）。进程内状态、重启清零。
 	turns *session.TurnIDs
+	// harness 同轮多步模型调用的 harnessMetadata 步骤状态（session/harness.go）。进程内状态、重启清零。
+	harness *session.HarnessTracker
 }
 
 // NewHandler 构建 handler。
@@ -163,7 +168,7 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.PromptMode == "" {
 		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), turns: session.NewTurnIDs()}
+	h := &Handler{cfg: cfg, mux: http.NewServeMux(), turns: session.NewTurnIDs(), harness: session.NewHarnessTracker()}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withKeyAuth(sdktranslator.FormatOpenAI, false, h.chatCompletions))
 	h.registerBridgeRoutes()
 	h.mux.HandleFunc("GET /v1/models", h.withKeyAuth(sdktranslator.FormatOpenAI, false, h.models))
@@ -329,20 +334,49 @@ const (
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	data := h.modelList()
-	// 客户端密钥只列白名单里的模型。id 带 cn: / global: 前缀，按裸名判。
-	if p := principalFrom(r.Context()); p.key != nil {
-		allowed := make([]map[string]any, 0, len(data))
-		for _, m := range data {
-			id, _ := m["id"].(string)
-			if _, bare := resolveModel(id); p.key.AllowsModel(bare) {
-				allowed = append(allowed, m)
-			}
+	data = append(data, h.cfg.Providers.Catalog(r.Context(), func(target string, groups []string) bool { return h.targetAllowed(r.Context(), target, groups, true) })...)
+	// 目录可能需要等待上游；返回前重新读取密钥，按当前权限过滤。
+	key := principalFrom(r.Context()).key
+	if key != nil {
+		now := time.Now()
+		current, ok := h.cfg.Keys.Get(key.ID, now)
+		switch {
+		case !ok:
+			writeOpenAIError(w, http.StatusUnauthorized, "key_deleted", "密钥已被删除")
+			return
+		case !current.Enabled:
+			writeOpenAIError(w, http.StatusUnauthorized, "key_disabled", "密钥已停用")
+			return
+		case current.Expired(now):
+			writeOpenAIError(w, http.StatusUnauthorized, "key_expired", "密钥已到期")
+			return
 		}
-		data = allowed
+		key = &current
+	}
+	live := h.loadLive()
+	allowed := make([]map[string]any, 0, len(data))
+	bareSources := []map[string]any{}
+	for _, model := range data {
+		id := model["id"].(string)
+		target, native, explicit := targets.Parse(id)
+		if _, hidden := live.HiddenModels[id]; hidden || !explicit {
+			continue
+		}
+		if key != nil && !key.AllowsTargetModel(target, native) {
+			continue
+		}
+		allowed = append(allowed, model)
+		if targets.WorkBuddy(target) && (key == nil || key.DefaultTarget == "" || key.DefaultTarget == target) {
+			bareSources = append(bareSources, model)
+		}
+	}
+	// 从可选地区重新生成裸名及元数据；新平台为默认上游时不列 WorkBuddy 裸名。
+	if h.cfg.GlobalEnabled && crossRealmOn(live.CrossRealm) {
+		allowed = append(bareModelEntries(bareSources), allowed...)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   data,
+		"data":   allowed,
 	})
 }
 
@@ -667,6 +701,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		peek.Model = routed
 	}
 
+	resolved, target, native := h.targetModel(r.Context(), peek.Model)
+	if target != "" {
+		if !h.targetAllowed(r.Context(), target, nil, false) {
+			writeOpenAIError(w, 403, "target_not_allowed", "密钥不允许使用该上游")
+			return
+		}
+		if !targets.WorkBuddy(target) {
+			h.providerChat(w, r, body, target, native, peek.Stream)
+			return
+		}
+		body = rewriteModel(body, resolved)
+		peek.Model = resolved
+	}
+
 	// 工具名名单：上游在没有 tools 的请求里会把工具调用吐成原生标记文本
 	// （见 upstream/dsml.go），修复层用它做严格判定。名单来自「本请求声明的 tools」
 	// 与「会话历史里出现过的工具名」两个来源——实测 tools 声明会在中转环节丢失，
@@ -731,7 +779,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		usageKey = livenessUsageKey
 	}
 	admitted := time.Now()
-	if status := h.admitKey(w, keyOwner, bareModel, admitted); status != 0 {
+	admitTarget := "workbuddy:cn"
+	if realm == "global" {
+		admitTarget = "workbuddy:global"
+	}
+	if status := h.admitKey(w, keyOwner, admitTarget, bareModel, admitted); status != 0 {
 		st.status, st.outcome = status, reqlog.OutcomeHTTPError
 		return
 	}
@@ -957,6 +1009,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		chatMeta.ConversationRequestID = session.TurnRequestID("")
 	}
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
+	// 消息级 ID 与 harnessMetadata 步骤在轮转循环外一次性定好（Peek 不推进）：
+	// 重试、换号、入口切换或排队重发沿用同一 messageID / stepIndex / previous（对齐官方
+	// startRetriedModelAttempt），仅在本次请求真正成功返回后 Commit 推进同轮下一步。
+	chatMeta.MessageID = session.NewUUIDv7Hex()
+	harnessStep := h.harness.Peek(chatMeta.ConversationRequestID)
+	chatMeta.HarnessStep = &harnessStep
 	// noteCache 把这一跳的前缀缓存观测交给未命中告警，按对话对照上一轮（见 cacheMissSignal）。
 	noteCache := func(acct *auth.Auth) {
 		if !st.hasCache {
@@ -1014,7 +1072,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.status = http.StatusServiceUnavailable
 			if slot.timedOut {
 				why := "在途都满"
-				if slot.rpm {
+				switch {
+				case slot.tpm && slot.rpm:
+					why = "在途满、每分钟请求数或每分钟 Token 数到上限"
+				case slot.tpm:
+					why = "在途满或每分钟 Token 数到上限"
+				case slot.rpm:
 					why = "在途满或每分钟请求数到上限"
 				}
 				log.Printf("WARN: [server] in-flight full: model=%s 能接的号%s，等了 %.1fs 仍没有空位，回 503",
@@ -1037,6 +1100,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.model = acct.Realm() + ":" + bareModel
 		}
 		tried[acct.UID] = true
+		if !h.workbuddyAccountAllowed(r.Context(), acct.UID, bareModel) {
+			continue
+		}
 		woke := slot.woke
 		slot.woke = false
 
@@ -1073,6 +1139,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
+		refreshed := false
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
@@ -1088,6 +1155,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
+			refreshed = true
+			h.cfg.Pool.ClearSessionDead(acct.UID)
 			if err := acct.SaveAtomic(); err != nil {
 				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
 				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
@@ -1100,15 +1169,48 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
-		attemptStarted := time.Now()
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
-		if isQueueWaiting(terr) {
-			// 6020 排进容量队列了：在这个号上照官方排队，到号了原样重发；不等了才拿着最后那次 6020
-			// 往下走，由下面回 503（见 capqueue.go）。
-			a := h.capacityQueue(r.Context(), acct, body, clientIP, chatMeta, bareModel,
-				chatAttempt{rc: rc, status: status, body: respBody, err: terr, started: attemptStarted})
-			rc, status, respBody, terr, attemptStarted = a.rc, a.status, a.body, a.err, a.started
+		usedToken := acct.AccessTokenValue()
+		attempt := h.dispatchWorkBuddy(r.Context(), acct, body, clientIP, chatMeta, bareModel)
+		if isQueueWaiting(attempt.err) {
+			attempt = h.capacityQueue(r.Context(), acct, body, clientIP, chatMeta, bareModel, attempt)
 		}
+		if errors.Is(attempt.err, errDispatchDenied) {
+			st.status, st.outcome = http.StatusForbidden, reqlog.OutcomeHTTPError
+			writeOpenAIError(w, st.status, "target_not_allowed", errDispatchDenied.Error())
+			return
+		}
+		// 上游返回非 12153 的 HTTP 401（如第三方导入凭证 expiresAt 失真或 accessToken 被提前吊销）：
+		// 同官方客户端按需单飞刷新一次并在当前账号原位重发；若刷新回 12153 则立即禁用换号。
+		if !refreshed && r.Context().Err() == nil && shouldRetryChat401(attempt.status, attempt.body, attempt.err, acct) {
+			if ok, rerr := h.cfg.Upstream.RefreshAfter401(acct, usedToken); ok {
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attempt.started, 0)
+				h.cfg.Pool.ClearSessionDead(acct.UID)
+				attempt = h.dispatchWorkBuddy(r.Context(), acct, body, clientIP, chatMeta, bareModel)
+				if isQueueWaiting(attempt.err) {
+					attempt = h.capacityQueue(r.Context(), acct, body, clientIP, chatMeta, bareModel, attempt)
+				}
+				if errors.Is(attempt.err, errDispatchDenied) {
+					st.status, st.outcome = http.StatusForbidden, reqlog.OutcomeHTTPError
+					writeOpenAIError(w, st.status, "target_not_allowed", errDispatchDenied.Error())
+					return
+				}
+			} else if rerr != nil {
+				var rue *upstream.Error
+				if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
+					recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attempt.started, 0)
+					st.status = rue.Status
+					lastErr = rerr
+					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+					fail(acct.UID)
+					if !rotateBackoff(i, r.Context()) {
+						break
+					}
+					continue
+				}
+				log.Printf("WARN: [server] chat refresh after 401 acct=%s: %v", logfmt.Label(acct.UID, acct.Nickname), rerr)
+			}
+		}
+		rc, status, respBody, terr, attemptStarted := attempt.rc, attempt.status, attempt.body, attempt.err, attempt.started
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
@@ -1365,6 +1467,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功
 				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
 				st.outcome = reqlog.OutcomeInterrupted
+				h.harness.Commit(chatMeta.ConversationRequestID, chatMeta.MessageID)
 				h.cfg.Pool.NoteSuccess(acct.UID)
 				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 				if sessKey != "" && h.cfg.Session != nil {
@@ -1373,6 +1476,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
 				st.outcome = reqlog.OutcomeSuccess
+				h.harness.Commit(chatMeta.ConversationRequestID, chatMeta.MessageID)
 				h.cfg.Pool.NoteSuccess(acct.UID)
 				// 11102/11158 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
 				// BlockModelClear 按 reason 前缀识别，只清这两类条目、不碰 6004 独立冷却。
@@ -1444,6 +1548,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if rememberTurn {
 			h.turns.Remember(sessKey, turn, chatMeta.ConversationRequestID, upstream.ResponseToolCallIDs(resp))
 		}
+		h.harness.Commit(chatMeta.ConversationRequestID, chatMeta.MessageID)
 		credit, total, hasCredit := usageCreditTotal(resp)
 		if usage, ok := resp["usage"].(map[string]any); ok {
 			if hit, miss, okC := upstream.UsageCacheTokens(usage); okC {
@@ -1495,7 +1600,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 错误（无上游原文）固定 no_healthy_account hint。
 	hint := upstream.NoHealthyAccountHint()
 	if slot.timedOut && lastErr == nil {
-		// 号都在、只是都忙（在途满或每分钟请求数到上限）：说清楚是忙，不是号坏了（见 waitSlot）。
+		// 号都在、只是都忙（在途满、每分钟请求数或每分钟 Token 数到上限）：说清楚是忙，不是号坏了（见 waitSlot）。
 		msg, hint = h.busyError(&slot)
 	} else if keyGroups != nil && lastErr == nil {
 		// 客户端密钥绑了分组：说清楚是这个密钥能用的号里没有能接的，别让人以为整个池子都挂了。
@@ -1596,6 +1701,7 @@ type slotWait struct {
 	woke     bool      // 这次选号是刚等完醒来的
 	timedOut bool      // 等到上限仍没有空位，末端错误据此说明是号都在忙
 	rpm      bool      // 等满时有号是因为每分钟请求数到上限才忙（pool.max_rpm），末端错误据此说明
+	tpm      bool      // 等满时有号是因为每分钟 Token 数到上限才忙（pool.max_tpm），末端错误据此说明
 	logged   bool      // 「等到空位」的日志已经记过
 }
 
@@ -1616,7 +1722,7 @@ func (h *Handler) waitSlot(ctx context.Context, freed <-chan struct{}, sw *slotW
 		sw.giveUp(h.cfg.Pool, tried, model, realm)
 		return false
 	}
-	// 每分钟请求数到上限的号不会 Release 叫醒人，靠 slotPoll 定时重看。
+	// 每分钟请求数或每分钟 Token 数到上限的号不会 Release 叫醒人，靠 slotPoll 定时重看。
 	t := time.NewTimer(min(left, slotPoll))
 	defer t.Stop()
 	slotWaitStarted()
@@ -1634,15 +1740,24 @@ func (h *Handler) waitSlot(ctx context.Context, freed <-chan struct{}, sw *slotW
 	return true
 }
 
-// giveUp 等满上限：记下等满了，以及是不是有号因为每分钟请求数到上限而忙。
+// giveUp 等满上限：记下等满了，以及是不是有号因为每分钟请求数或每分钟 Token 数到上限而忙。
 func (sw *slotWait) giveUp(p *pool.Pool, tried map[string]bool, model, realm string) {
 	sw.timedOut = true
 	sw.rpm = p.RPMBusy(tried, model, realm)
+	sw.tpm = p.TPMBusy(tried, model, realm)
 }
 
 // busyError 号都在忙、等满仍没空位时回给客户端的说明与 gateway_hint（对话与搜索共用）。
 func (h *Handler) busyError(sw *slotWait) (msg, hint string) {
 	wait := h.cfg.Pool.InFlightWait()
+	if sw.tpm && sw.rpm {
+		return fmt.Sprintf("all accounts are busy: every account that can serve this request is at its tokens-per-minute, requests-per-minute, or in-flight limit, no free slot after waiting %s, please retry later", wait),
+			"tpm_full: raise pool.max_tpm / pool.max_tpm_global or pool.max_rpm / pool.max_rpm_global, add accounts, or retry later"
+	}
+	if sw.tpm {
+		return fmt.Sprintf("all accounts are busy: every account that can serve this request is at its tokens-per-minute or in-flight limit, no free slot after waiting %s, please retry later", wait),
+			"tpm_full: raise pool.max_tpm / pool.max_tpm_global, add accounts, or retry later"
+	}
 	if sw.rpm {
 		return fmt.Sprintf("all accounts are busy: every account that can serve this request is at its requests-per-minute or in-flight limit, no free slot after waiting %s, please retry later", wait),
 			"rpm_full: raise pool.max_rpm / pool.max_rpm_global, add accounts, or retry later"
@@ -1732,16 +1847,16 @@ func promptTooLongMessage(body string) string {
 // usageCreditTotal 从聚合响应取 usage.credit 与 total_tokens（成本台账非流式入口）。
 // 任一字段缺失/非法 → ok=false（不记录）。
 func usageCreditTotal(resp map[string]any) (credit float64, total int, ok bool) {
-	usage, _ := resp["usage"].(map[string]any)
-	if usage == nil {
+	u, _ := resp["usage"].(map[string]any)
+	if u == nil {
 		return 0, 0, false
 	}
-	c, _ := usage["credit"].(float64)
-	t, _ := usage["total_tokens"].(float64)
+	c, _ := u["credit"].(float64)
+	t, _ := u["total_tokens"].(float64)
 	if t <= 0 {
 		return 0, 0, false
 	}
-	return c, int(t), true
+	return usage.NormalizeCredit(c), int(t), true
 }
 
 // rotateBackoff 轮转间指数退避 + 抖动（WAF 403 修复 P0-2）：第 i 次轮转失败
@@ -2065,4 +2180,14 @@ func (h *Handler) hintOf(kind upstream.ErrKind, body, bareModel string, hasImage
 		msg = uerr.Msg
 	}
 	return upstream.GatewayHint(kind, msg, h.hintContext(bareModel, hasImage))
+}
+
+func shouldRetryChat401(status int, body []byte, err error, acct *auth.Auth) bool {
+	if acct == nil || strings.TrimSpace(acct.RefreshTokenValue()) == "" {
+		return false
+	}
+	if upstream.IsRefreshableError(err) {
+		return true
+	}
+	return err == nil && upstream.IsRefreshable401(status, string(body))
 }

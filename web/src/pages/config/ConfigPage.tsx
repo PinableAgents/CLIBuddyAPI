@@ -18,9 +18,11 @@ import {
   ALL_FIELDS, CONFIG_TABS, changedFields, fromForm, tabOfField, toForm, validateField, type FieldDef, type FormValues,
 } from '../../lib/config'
 import { toastError } from '../../lib/hooks'
-import { qk, useConfig, useLogStorage } from '../../lib/queries'
+import { useHasProviderData, qk, useConfig, useLogStorage } from '../../lib/queries'
 import type { SaveConfigResp } from '../../lib/types'
 import { BusyButton, Confirm, Loaded } from '../../components/Feedback'
+import { FloatingActionBar } from '../../components/FloatingActionBar'
+import { InfoTip } from '../../components/Panel'
 import { StoreFooter } from './StoreFooter'
 
 export function ConfigPage() {
@@ -33,6 +35,7 @@ export function ConfigPage() {
 }
 
 function ConfigForm({ path, config }: { path?: string; config: Record<string, unknown> }) {
+  const multiPlatform = useHasProviderData()
   const qc = useQueryClient()
   const base = useMemo(() => toForm(config), [config])
   const [edits, setEdits] = useState<FormValues>({})
@@ -67,6 +70,8 @@ function ConfigForm({ path, config }: { path?: string; config: Record<string, un
       void qc.invalidateQueries({ queryKey: qk.overview })
       // 改了保留天数或容量上限，网关保存时就清理一次：占用跟着变
       void qc.invalidateQueries({ queryKey: qk.logStorage })
+      // 改了检查更新开关或更新通道，侧栏提醒和版本信息弹窗跟着变
+      void qc.invalidateQueries({ queryKey: qk.version })
     } catch (e) {
       toastError(e, '保存失败：')
     } finally {
@@ -79,7 +84,10 @@ function ConfigForm({ path, config }: { path?: string; config: Record<string, un
 
   return (
     <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); void save() }}>
-      {path && <p className="text-sm text-muted">配置文件：<span className="font-mono">{path}</span></p>}
+      {(path || multiPlatform) && <div className="flex flex-wrap items-center gap-1">
+        {path && <p className="break-all text-sm text-muted">配置文件：<span className="font-mono">{path}</span></p>}
+        {multiPlatform && <InfoTip label="配置适用范围">服务、鉴权、日志和客户端密钥适用于全部平台。积分、签到、成长任务与跨域成本策略为 WorkBuddy 专属。Trae／Qoder 的暂停、分组、优先级、代理、模型限制及测活模型在账号设置中修改。</InfoTip>}
+      </div>}
       <Tabs selectedKey={tab} onSelectionChange={(k) => setTab(String(k))}>
         <Tabs.ListContainer>
           <Tabs.List aria-label="配置分组">
@@ -124,16 +132,14 @@ function ConfigForm({ path, config }: { path?: string; config: Record<string, un
         })}
       </Tabs>
 
-      <Card className="sticky bottom-3 z-30 flex-row flex-wrap items-center gap-3 p-3 shadow-lg">
+      <FloatingActionBar open={changed.length > 0 || saving} ariaLabel="保存配置">
         <span className="text-sm text-muted">
-          {changed.length === 0 ? '没有改动' : `改了 ${changed.length} 项`}
+          改了 {changed.length} 项
           {restartChanged > 0 && <span className="text-warning">，其中 {restartChanged} 项需重启进程生效</span>}
         </span>
-        <div className="ml-auto flex gap-2">
-          <Button variant="secondary" isDisabled={changed.length === 0 || saving} onPress={() => setEdits({})}>放弃修改</Button>
-          <BusyButton type="submit" variant="primary" busy={saving} isDisabled={changed.length === 0}>保存配置</BusyButton>
-        </div>
-      </Card>
+        <Button size="sm" variant="secondary" isDisabled={changed.length === 0 || saving} onPress={() => setEdits({})}>放弃修改</Button>
+        <BusyButton type="submit" size="sm" variant="primary" busy={saving} isDisabled={changed.length === 0}>保存配置</BusyButton>
+      </FloatingActionBar>
 
       <Confirm
         open={blocker.status === 'blocked'}

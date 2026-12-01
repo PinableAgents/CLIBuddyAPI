@@ -9,7 +9,8 @@
   },
   "panel": {
     "package_detail_limit": 5,
-    "update_check": true
+    "update_check": true,
+    "update_channel": "stable"
   },
   "logging": {
     "request_archive_enabled": true,
@@ -84,6 +85,8 @@
     "in_flight_wait": "30s",
     "max_rpm": 0,
     "max_rpm_global": 0,
+    "max_tpm": 0,
+    "max_tpm_global": 0,
     "breaker_threshold": 3,
     "breaker_cooldown": "30m",
     "breaker_cooldown_max": "6h",

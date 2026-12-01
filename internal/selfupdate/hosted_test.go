@@ -14,7 +14,10 @@ func TestHostedNeverSwitchesOrUpdates(t *testing.T) {
 	installed(t, prep, Manifest{Version: "1.2.0"}, fakeBinary("1.2.0"))
 	calls := stubExec(t, nil)
 
-	u := Hosted(dataDir, "1.1.0", reason)
+	u := Hosted(dataDir, "1.15.2", reason)
+	if !u.NeedsLegacyKeyRecovery() {
+		t.Fatal("外部宿主回退时必须保留仅 v1 版本可读的管理入口")
+	}
 	if len(*calls) != 0 {
 		t.Fatalf("托管模式不应 exec: %+v", *calls)
 	}

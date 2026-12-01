@@ -22,7 +22,9 @@ import (
 	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
 	"github.com/yreidev/workbuddy2api-panel/internal/pool"
 	"github.com/yreidev/workbuddy2api-panel/internal/reqlog"
+	"github.com/yreidev/workbuddy2api-panel/internal/targets"
 	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
+	"github.com/yreidev/workbuddy2api-panel/internal/usage"
 )
 
 // maxUserAgentLen 归档与面板展示保留的 UA 字节上限。UA 是客户端完全可控的
@@ -54,6 +56,8 @@ func SetChatLogOutput(w io.Writer) { chatLogOut = w }
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
+	target           string
+	tokensKnown      bool
 	start            time.Time
 	model            string
 	mode             string // "stream" | "sync"
@@ -68,6 +72,7 @@ type chatStat struct {
 	attempts         int
 	credit           float64
 	hasCredit        bool
+	creditUnit       string
 	promptTokens     int64
 	completionTokens int64
 	totalTokens      int64
@@ -191,30 +196,30 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	if len(chunk.Usage) == 0 || string(chunk.Usage) == "null" {
 		return
 	}
-	var usage struct {
+	var u struct {
 		PromptTokens     *int     `json:"prompt_tokens"`
 		CompletionTokens *int     `json:"completion_tokens"`
 		TotalTokens      *int     `json:"total_tokens"`
 		Credit           *float64 `json:"credit"`
 	}
-	if json.Unmarshal(chunk.Usage, &usage) != nil {
+	if json.Unmarshal(chunk.Usage, &u) != nil {
 		return
 	}
-	if usage.PromptTokens != nil {
+	if u.PromptTokens != nil {
 		s.hasPromptTokens = true
-		s.promptTokens = *usage.PromptTokens
+		s.promptTokens = *u.PromptTokens
 	}
-	if usage.CompletionTokens != nil {
+	if u.CompletionTokens != nil {
 		s.hasCompletionTokens = true
-		s.completionTokens = *usage.CompletionTokens
+		s.completionTokens = *u.CompletionTokens
 	}
-	if usage.TotalTokens != nil {
+	if u.TotalTokens != nil {
 		s.hasTotalTokens = true
-		s.totalTokens = *usage.TotalTokens
+		s.totalTokens = *u.TotalTokens
 	}
-	if usage.Credit != nil {
+	if u.Credit != nil {
 		s.hasCredit = true
-		s.credit = *usage.Credit
+		s.credit = usage.NormalizeCredit(*u.Credit)
 	}
 	// 缓存字段各家写法不一（prompt_cache_hit_tokens、prompt_tokens_details.cached_tokens 等），
 	// 和非流式共用一套别名口径。
@@ -434,6 +439,11 @@ func (t *requestTrace) event(status int, errBody []byte) reqlog.Event {
 		e.Account = logfmt.Label(s.uid, s.nick)
 		e.Proxy = s.proxy
 		e.Model = s.model
+		e.Target = s.target
+		if s.target != "" && !targets.WorkBuddy(s.target) {
+			e.AccountID = s.uid
+		}
+		e.TokensKnown = s.tokensKnown || s.toks >= 0
 		e.Outcome = s.outcome
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
@@ -442,6 +452,7 @@ func (t *requestTrace) event(status int, errBody []byte) reqlog.Event {
 		e.TotalTokens = s.totalTokens
 		e.Credit = s.credit
 		e.HasCredit = s.hasCredit
+		e.CreditUnit = s.creditUnit
 		e.CacheHitTokens = s.cacheHit
 		e.CacheMissTokens = s.cacheMiss
 	}
@@ -640,8 +651,8 @@ func logChatRowEx(ttfb, total time.Duration, model, mode, uid, nick string, stat
 // 上游的前缀缓存有的模型按号存（deepseek），有的按会话 id 存、换号也接得上（glm-5.3-flash），
 // 见 docs/official-client.md：新对话的头一轮、换了号、换了会话 id 都可能整段未命中，这些是预期内的。以前按模型笼统判断
 // 「此前命中过」，把它们都报成了异常（issue #2）。现在按对话（会话键）记下上一轮的模型、号、
-// 会话 id 和消息条数；这段对话命中过、这一轮大前缀（≥1000 token）却一点没命中时，对照上一轮说原因：
-//   - 换了模型 / 换了号 / 会话 id 变了 / 消息比上一轮少（客户端压缩或改写了历史）：预期内，记 INFO；
+// 会话 id、消息条数和输入 token 数；这段对话命中过、这一轮大前缀（≥1000 token）却一点没命中时，对照上一轮说原因：
+//   - 换了模型 / 换了号 / 会话 id 变了 / 消息或输入 token 比上一轮少（客户端压缩或改写了历史）：预期内，记 INFO；
 //   - 都没变：同一个号、同一个会话 id，上游没留住缓存，记 WARN，带上距上一轮多久。
 //
 // 每段对话 10 分钟内最多记一行。没有会话键的请求认不出是哪段对话，不判断。
@@ -654,6 +665,7 @@ type cacheMissSignal struct {
 type convCacheState struct {
 	model, uid, acct, convID string
 	msgs                     int
+	prompt                   int64
 	at                       time.Time
 	hit                      bool      // 这段对话命中过
 	logged                   time.Time // 上次记日志的时刻
@@ -694,7 +706,7 @@ func (c *cacheMissSignal) note(o cacheObservation) {
 	if !seen && len(c.convs) >= cacheMissTrackMax {
 		c.evictLocked(now)
 	}
-	cur := convCacheState{model: o.model, uid: o.uid, acct: o.acct, convID: o.convID, msgs: o.msgs, at: now,
+	cur := convCacheState{model: o.model, uid: o.uid, acct: o.acct, convID: o.convID, msgs: o.msgs, prompt: o.prompt, at: now,
 		hit: prev.hit || o.hit > 0, logged: prev.logged}
 	c.convs[o.key] = cur
 	// 命中了、小前缀、头一次见到的对话、这段对话从没命中过（模型不缓存或还没缓存上）都不提示。
@@ -726,6 +738,8 @@ func cacheMissReason(prev convCacheState, o cacheObservation) string {
 		return "会话 id 变了，部分模型按会话 id 缓存"
 	case o.msgs < prev.msgs:
 		return fmt.Sprintf("消息比上一轮少（%d → %d 条），客户端压缩或改写了历史", prev.msgs, o.msgs)
+	case prev.prompt > 0 && o.prompt < prev.prompt:
+		return fmt.Sprintf("输入 token 比上一轮少（%d → %d），客户端压缩或改写了历史", prev.prompt, o.prompt)
 	}
 	return ""
 }

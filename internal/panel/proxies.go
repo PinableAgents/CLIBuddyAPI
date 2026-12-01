@@ -56,12 +56,59 @@ func writeProxyErr(w http.ResponseWriter, err error) {
 	}
 }
 
+// proxyAccountsAndView 汇总代理池视图与全平台（WorkBuddy + Trae/Qoder）账号代理状态，
+// 供 /panel/api/proxies 与 /panel/api/status 共享同一口径（含 ExitIP/ExitGeo 与 Warnings.Blocked）。
+func (p *Panel) proxyAccountsAndView() (proxies.View, map[string]proxies.AccountView) {
+	view := p.cfg.Proxies.View()
+	accounts := p.cfg.Proxies.AccountViews()
+	if p.cfg.Providers == nil {
+		return view, accounts
+	}
+	poolNames := make(map[string]string, len(view.Pools))
+	for _, pl := range view.Pools {
+		poolNames[pl.ID] = pl.Name
+	}
+	for _, a := range p.cfg.Providers.List() {
+		account := proxies.AccountView{Proxy: a.ProxyID, Manual: a.ProxyID != ""}
+		if a.ProxyID == "" && view.Settings.RequireBound {
+			account.Blocked = "只允许使用已绑定代理的账号"
+		}
+		if a.ProxyID != "" {
+			account.Blocked = "绑定的代理已不存在，请重新绑定"
+			for i := range view.Proxies {
+				px := &view.Proxies[i]
+				if px.ID != a.ProxyID {
+					continue
+				}
+				px.PlatformAccounts = append(px.PlatformAccounts, a.ID)
+				account.ProxyName = px.Name
+				account.Pool = px.Pool
+				account.PoolName = poolNames[px.Pool]
+				if e := px.Health.Exit; e != nil {
+					account.ExitIP, account.ExitGeo = e.IP, e.Geo()
+				}
+				account.Blocked = ""
+				if !px.Usable {
+					account.Blocked = "绑定的代理不可用或已到期"
+				}
+				break
+			}
+		}
+		if account.Blocked != "" {
+			view.Warnings.Blocked++
+		}
+		accounts[a.ID] = account
+	}
+	return view, accounts
+}
+
 // proxiesList GET /panel/api/proxies：代理页的全部数据，外加每个号的代理情况（账号池卡片也用）。
 func (p *Panel) proxiesList(w http.ResponseWriter, r *http.Request) {
 	if !p.proxiesReady(w) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"view": p.cfg.Proxies.View(), "accounts": p.cfg.Proxies.AccountViews()})
+	view, accounts := p.proxyAccountsAndView()
+	writeJSON(w, http.StatusOK, map[string]any{"view": view, "accounts": accounts})
 }
 
 // proxyImportInput 批量导入：一行一个代理；Scheme 没写协议的行按什么算（http / socks5）；Pool 导入到哪个
