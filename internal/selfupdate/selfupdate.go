@@ -96,6 +96,7 @@ type Status struct {
 
 // Updater 一键更新。Launch 创建；main 设好 Restart 和 Grace 后交给面板。
 type Updater struct {
+	hosted      bool
 	version     string // 正在跑的版本
 	dir         string // 数据目录里的 bin/（绝对路径）
 	baseExe     string // 自带程序
@@ -135,6 +136,7 @@ func Launch(dataDir, version string) *Updater {
 func Hosted(dataDir, version, reason string) *Updater {
 	u := newUpdater(dataDir, version)
 	u.unsupported = reason
+	u.hosted = true
 	return u
 }
 
@@ -289,10 +291,10 @@ func (u *Updater) setPhase(phase string) {
 	u.mu.Unlock()
 }
 
-// NeedsLegacyKeyRecovery 表示自动回退会启动仅识别 v1 密钥的自带程序。
+// NeedsLegacyKeyRecovery 保留旧版管理入口，不把旧密钥快照恢复为活跃权限。
 func (u *Updater) NeedsLegacyKeyRecovery() bool {
 	const firstV2 = "1.14.0-rc.1"
-	return u.override && changelog.Compare(u.version, firstV2) >= 0 && changelog.Compare(u.baseVersion, firstV2) < 0
+	return u.hosted || u.override && changelog.Compare(u.version, firstV2) >= 0 && changelog.Compare(u.baseVersion, firstV2) < 0
 }
 
 // Rollback 删掉数据目录里的版本。正跑着它时重启回自带版本（返回 true）；没跑着（如自动退回后

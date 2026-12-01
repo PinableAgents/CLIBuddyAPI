@@ -244,6 +244,7 @@ func runQoderMachineCommand(ctx context.Context, binary, command string, args []
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.Command(command, args...)
+	configureQoderProcess(cmd)
 	stdout := &qoderBoundedOutput{limit: 1 << 20}
 	stderr := &qoderBoundedOutput{limit: 64 << 10}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -265,8 +266,8 @@ wait:
 			break wait
 		case <-ctx.Done():
 			collectQoderChildren(cmd.Process.Pid, children)
-			// 只终止本次启动的进程及核验过启动时间的子进程，不按名字或进程组杀进程。
-			killErr := cmd.Process.Kill()
+			// 先终止本次启动的独立进程组，再回收已核验身份的脱离组后代。
+			killErr := killQoderProcess(cmd)
 			if errors.Is(killErr, os.ErrProcessDone) {
 				killErr = nil
 			}
@@ -329,9 +330,6 @@ func collectQoderChildren(pid int, children map[int]string) {
 		for _, field := range strings.Fields(string(raw)) {
 			child, err := strconv.Atoi(field)
 			if err != nil {
-				continue
-			}
-			if _, seen := children[child]; seen {
 				continue
 			}
 			if start := qoderProcessStart(child); start != "" {
