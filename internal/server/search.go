@@ -29,6 +29,7 @@ import (
 	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
 	"github.com/yreidev/workbuddy2api-panel/internal/session"
+	"github.com/yreidev/workbuddy2api-panel/internal/targets"
 	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 )
 
@@ -125,6 +126,12 @@ func searchPenalized(kind upstream.ErrKind) bool {
 
 // runSearch 换着号搜一次（规则见文件头）。st 记下用了哪个号、试了几次，交给请求记录和流水行。
 func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model string, meta upstream.ChatMeta, st *chatStat) (*upstream.SearchOutcome, *searchFailure) {
+	model, _ = h.routeModel(ctx, model)
+	resolved, target, _ := h.targetModel(ctx, model)
+	if target != "" && (!targets.WorkBuddy(target) || !h.targetAllowed(ctx, target, nil, false)) {
+		return nil, &searchFailure{status: 400, code: "search_not_supported", msg: "该上游不提供网关联网搜索"}
+	}
+	model = resolved
 	tried, _ := h.keyScope(ctx) // 客户端密钥绑了分组时只用组里的号
 	realm, cnFirst := h.searchRealm(model, tried)
 	var lastErr error
@@ -143,6 +150,9 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 			break
 		}
 		tried[acct.UID] = true
+		if !h.workbuddyAccountAllowed(ctx, acct.UID, "") {
+			continue
+		}
 		st.uid, st.nick, st.model = acct.UID, acct.Nickname, searchModel
 		st.proxy = h.proxyName(acct.UID)
 		if acct.IsGlobal() {
@@ -162,6 +172,7 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 			}
 			continue
 		}
+		refreshed := false
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				h.cfg.Pool.Release(acct.UID)
@@ -177,12 +188,38 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 				}
 				continue
 			}
+			refreshed = true
+			h.cfg.Pool.ClearSessionDead(acct.UID)
 			if err := acct.SaveAtomic(); err != nil {
 				log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
 			}
 		}
+		if !h.workbuddyAccountAllowed(ctx, acct.UID, "") {
+			h.cfg.Pool.Release(acct.UID)
+			return nil, &searchFailure{status: http.StatusForbidden, code: "target_not_allowed", msg: errDispatchDenied.Error()}
+		}
+		usedToken := acct.AccessTokenValue()
 		st.attempts++
 		out, err := h.cfg.Upstream.Search(ctx, acct, q, meta)
+		if !refreshed && ctx.Err() == nil && upstream.IsRefreshableError(err) && strings.TrimSpace(acct.RefreshTokenValue()) != "" {
+			if ok, rerr := h.cfg.Upstream.RefreshAfter401(acct, usedToken); ok {
+				h.cfg.Pool.ClearSessionDead(acct.UID)
+				st.attempts++
+				out, err = h.cfg.Upstream.Search(ctx, acct, q, meta)
+			} else if rerr != nil {
+				var rue *upstream.Error
+				if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
+					h.cfg.Pool.Release(acct.UID)
+					lastErr = rerr
+					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+					if !rotateBackoff(i, ctx) {
+						break
+					}
+					continue
+				}
+				log.Printf("WARN: [server] search refresh after 401 acct=%s: %v", logfmt.Label(acct.UID, acct.Nickname), rerr)
+			}
+		}
 		h.cfg.Pool.Release(acct.UID)
 		if err == nil {
 			return out, nil

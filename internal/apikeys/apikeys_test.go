@@ -74,7 +74,7 @@ func TestCreate(t *testing.T) {
 	if err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("文件应已写入且为 0600: %v %v", st, err)
 	}
-	if f := readFile(t, path); f.Version != fileVersion || len(f.Keys) != 1 || f.Keys[0].Secret != k.Secret {
+	if f := readFile(t, path); string(f.Version) != fileVersion || len(f.Keys) != 1 || f.Keys[0].Secret != k.Secret {
 		t.Fatalf("file = %+v", f)
 	}
 	got, ok := s.Lookup(k.Secret)
@@ -545,4 +545,102 @@ func TestKeyGroups(t *testing.T) {
 	if again, _ := s.Lookup(a.Secret); again.Groups[0] != "g1" {
 		t.Fatalf("库里的分组被调用方改了: %v", again.Groups)
 	}
+}
+
+// TestGetClonesAndRollsToday Get 按 ID 直接查找，返回深拷贝，且跨日切与 List 口径一致。
+func TestGetClonesAndRollsToday(t *testing.T) {
+	var nilStore *Store
+	if _, ok := nilStore.Get("any", t0); ok {
+		t.Fatal("nil Store.Get 应返回 false")
+	}
+	s, _ := newStore(t)
+	k := mustCreate(t, s, Input{
+		Name:           "直查",
+		Enabled:        true,
+		Groups:         []string{"g1"},
+		Models:         []string{"qoder:cn:*"},
+		AllowedTargets: []string{"qoder:cn"},
+		DefaultTarget:  "qoder:cn",
+	})
+	if d := s.AdmitTarget(k.ID, "qoder:cn", "qoder:cn:model", t0); d != nil {
+		t.Fatalf("AdmitTarget 被意外拒绝: %+v", d)
+	}
+	s.Record(k.ID, t0, 50, 1.5, true)
+
+	if _, ok := s.Get("missing", t0); ok {
+		t.Fatal("不存在的 ID 应返回 false")
+	}
+	got, ok := s.Get(k.ID, t0)
+	if !ok || got.DefaultTarget != "qoder:cn" || got.Today != (Usage{Requests: 1, Tokens: 50, Credits: 1.5}) || got.Used != got.Today {
+		t.Fatalf("当天 Get 返回不对: ok=%v got=%+v", ok, got)
+	}
+	got.Groups[0] = "tampered"
+	got.Models[0] = "tampered"
+	got.AllowedTargets[0] = "tampered"
+
+	nextDay := t0.Add(24 * time.Hour)
+	rolled, ok := s.Get(k.ID, nextDay)
+	listed := s.List(nextDay)
+	if !ok || len(listed) != 1 {
+		t.Fatalf("跨日查询失败: ok=%v list=%d", ok, len(listed))
+	}
+	if rolled.Groups[0] != "g1" || rolled.Models[0] != "qoder:cn:*" || rolled.AllowedTargets[0] != "qoder:cn" {
+		t.Fatalf("Get 返回切片未深拷贝: %+v", rolled)
+	}
+	if rolled.Today != (Usage{}) || rolled.Day != "2026-10-21" || rolled.Used != listed[0].Used || rolled.Today != listed[0].Today {
+		t.Fatalf("跨日 Get 与 List 不一致: get=%+v list=%+v", rolled, listed[0])
+	}
+}
+
+// TestCreditLimitFloatNormalization 连续小数扣费与历史脏文件均消除尾差，积分上限准时拦截。
+func TestCreditLimitFloatNormalization(t *testing.T) {
+	t.Run("累计积分消尾差且到上限准时拦截", func(t *testing.T) {
+		s, _ := newStore(t)
+		k := mustCreate(t, s, Input{
+			Name:       "浮点限额",
+			Enabled:    true,
+			DailyLimit: Limits{Credits: 1.3},
+			TotalLimit: Limits{Credits: 1.3},
+		})
+		if d := s.Admit(k.ID, t0); d != nil {
+			t.Fatalf("第 1 次放行失败: %v", d)
+		}
+		s.Record(k.ID, t0, 10, 0.6, true)
+		if d := s.Admit(k.ID, t0); d != nil {
+			t.Fatalf("第 2 次放行失败: %v", d)
+		}
+		s.Record(k.ID, t0, 10, 0.7, true)
+
+		got, ok := s.Get(k.ID, t0)
+		if !ok || got.Today.Credits != 1.3 || got.Used.Credits != 1.3 {
+			t.Fatalf("0.6+0.7 累计残留尾差: %+v", got)
+		}
+		d := s.Admit(k.ID, t0)
+		if d == nil || d.Status != http.StatusTooManyRequests || !strings.Contains(d.Message, "积分 1.3") {
+			t.Fatalf("达积分上限未正确拦截: %+v", d)
+		}
+	})
+
+	t.Run("磁盘已有尾差密钥文件加载即归一化", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data", "api_keys.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		raw := `{"version":"2","keys":[{"id":"klegacy01","name":"历史密钥","secret":"sk-fixture-legacy-secret-0000000000","enabled":true,"created_at":"2026-10-20T04:00:00Z","daily_limit":{"credits":1.3000000000000003},"total_limit":{"credits":181.52000000000004},"used":{"requests":2,"tokens":20,"credits":1.2999999999999998},"today":{"requests":2,"tokens":20,"credits":1.2999999999999998},"day":"2026-10-20"}]}`
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := s.List(t0)
+		if len(list) != 1 || list[0].DailyLimit.Credits != 1.3 || list[0].TotalLimit.Credits != 181.52 || list[0].Used.Credits != 1.3 || list[0].Today.Credits != 1.3 {
+			t.Fatalf("历史密钥文件未归一化: %+v", list)
+		}
+		d := s.Admit("klegacy01", t0)
+		if d == nil || d.Status != http.StatusTooManyRequests || !strings.Contains(d.Message, "积分 1.3") {
+			t.Fatalf("历史密钥归一化后限额判断异常: %+v", d)
+		}
+	})
 }

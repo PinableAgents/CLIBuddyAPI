@@ -128,7 +128,7 @@ func TestRunURLCNAndGlobal(t *testing.T) {
 			t.Fatalf("不应 fatal: %s", errb)
 		}
 		// 授权页地址按官方 openAuthUrl 修饰：version 与国内版的登录观测参数。
-		if !strings.HasPrefix(strings.TrimSpace(out), "https://auth.example/authorize?x=1&version=5.9.3&traceparent=") {
+		if !strings.HasPrefix(strings.TrimSpace(out), "https://auth.example/authorize?x=1&version=5.11.3&traceparent=") {
 			t.Fatalf("stdout=%q", out)
 		}
 		raw, err := os.ReadFile(statePath)
@@ -158,8 +158,11 @@ func TestRunURLCNAndGlobal(t *testing.T) {
 			h.Get("X-No-Authorization") != "true" || h.Get("X-No-User-Id") != "true" {
 			t.Fatalf("发起授权的头不对: %v", h)
 		}
-		if ua := h.Get("User-Agent"); !strings.Contains(ua, "WorkBuddy/5.9.3") || !strings.Contains(ua, "CLI/") {
+		if ua := h.Get("User-Agent"); !strings.Contains(ua, "WorkBuddy/5.11.3") || !strings.Contains(ua, "CLI/") {
 			t.Fatalf("国内版 UA 不对: %q", ua)
+		}
+		if h.Get("X-Client-Version") != "5.11.3" || h.Get("X-Client-Platform") != "macos" || h.Get("X-Client-Product") != "WorkBuddy" {
+			t.Fatalf("国内版客户端身份头不对: %v", h)
 		}
 		if h.Get("X-Request-ID") == "" || len(h.Get("X-Request-ID")) != 32 {
 			t.Fatalf("X-Request-ID 应为 32 位 hex: %q", h.Get("X-Request-ID"))
@@ -173,7 +176,7 @@ func TestRunURLCNAndGlobal(t *testing.T) {
 		if fatal {
 			t.Fatalf("不应 fatal: %s", errb)
 		}
-		if !strings.Contains(out, "auth.example/authorize?x=1&version=5.9.4") || strings.Contains(out, "loginSessionId") {
+		if !strings.Contains(out, "auth.example/authorize?x=1&version=5.11.7") || strings.Contains(out, "loginSessionId") {
 			t.Fatalf("stdout=%q", out)
 		}
 		reqs := fake.requests()
@@ -184,8 +187,11 @@ func TestRunURLCNAndGlobal(t *testing.T) {
 		if h.Get("X-Domain") != "www.workbuddy.ai" {
 			t.Fatalf("国际版 X-Domain 不对: %v", h)
 		}
-		if ua := h.Get("User-Agent"); !strings.Contains(ua, "workbuddy-ai/5.9.4") {
+		if ua := h.Get("User-Agent"); !strings.Contains(ua, "workbuddy-ai/5.11.7") {
 			t.Fatalf("国际版 UA 不对: %q", ua)
+		}
+		if h.Get("X-Client-Version") != "5.11.7" || h.Get("X-Client-Platform") != "macos" || h.Get("X-Client-Product") != "workbuddy-ai" {
+			t.Fatalf("国际版客户端身份头不对: %v", h)
 		}
 	})
 }

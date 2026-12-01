@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
 	"github.com/yreidev/workbuddy2api-panel/internal/panel"
 	"github.com/yreidev/workbuddy2api-panel/internal/pool"
+	"github.com/yreidev/workbuddy2api-panel/internal/providers"
 	"github.com/yreidev/workbuddy2api-panel/internal/proxies"
 	"github.com/yreidev/workbuddy2api-panel/internal/redisstore"
 	"github.com/yreidev/workbuddy2api-panel/internal/reqlog"
@@ -45,7 +47,7 @@ import (
 // appVersion 网关版本，按语义化版本独立编号（不带 v）：有使用者看得到的改动就在推送前升版本号，
 // 并在 docs/CHANGELOG.md 顶部写好这一版的条目（测试会核对两者一致）；推送到 main 后 CI 自动打
 // vX.Y.Z 标签、建 Release、给镜像打版本标签。规则见 docs/releasing.md。
-const appVersion = "1.13.2"
+const appVersion = "1.15.2"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -189,6 +191,8 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	p.SetInFlightWait(cfg.InFlightWaitDur)             // 号都在途占满时排队等空位（默认 30s；0 不等）
 	p.SetMaxRPM(cfg.Pool.MaxRPM)                       // 每号每分钟请求数上限（0 不限），超了同在途满
 	p.SetMaxRPMGlobal(cfg.Pool.MaxRPMGlobal)
+	p.SetMaxTPM(cfg.Pool.MaxTPM) // 每号每分钟 Token 数上限（0 不限），超了同在途满
+	p.SetMaxTPMGlobal(cfg.Pool.MaxTPMGlobal)
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
@@ -345,6 +349,7 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 		RecordClientInfo:     cfg.Logging.RequestClientInfo,
 		CrossRealm:           string(cfg.Pool.CrossRealm),
 		UpdateCheck:          cfg.Panel.UpdateCheck,
+		UpdateChannel:        cfg.Panel.UpdateChannel,
 		ModelRoutes:          cfg.ModelRoutes,
 		HiddenModels:         livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
 	})
@@ -359,8 +364,32 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 
 	// 客户端密钥（面板里建、发给别人调 /v1/* 的密钥）：与 state 文件同目录。读不了就不启动——
 	// 当成没有密钥会让「建过密钥就必须带」的规则悄悄失效，接口变成谁都能调。
-	keys, err := apikeys.Open(stateSibling(cfg.StateFile, "api_keys.json"))
+	openKeys := apikeys.Open
+	if upd.NeedsLegacyKeyRecovery() {
+		openKeys = apikeys.OpenWithLegacyRecovery
+	}
+	keys, err := openKeys(stateSibling(cfg.StateFile, "api_keys.json"))
 	if err != nil {
+		return false, err
+	}
+	providerManager, err := providers.Open(stateSibling(cfg.StateFile, "providers.json"), up.ChatHTTP)
+	if err != nil {
+		return false, err
+	}
+	flushProviderActivity := func() {
+		if err := providerManager.FlushActivity(); err != nil {
+			log.Printf("[providers] 补写平台账本失败: %v", err)
+		}
+	}
+	defer flushProviderActivity()
+	defer func() {
+		if err := providerManager.Close(); err != nil {
+			log.Printf("[providers] 关闭本地授权回调失败: %v", err)
+		}
+	}()
+	providerManager.SetProxies(proxyReg)
+	providerManager.SetUsage(rec)
+	if err := providerManager.EnableQoderUMID(up.EnvProxyURL()); err != nil {
 		return false, err
 	}
 	keys.Start()
@@ -412,8 +441,10 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	log.Printf("[logs] 积分获取流水 %s：%s", stateSibling(cfg.StateFile, "credit-logs"),
 		runtimeLogText(cfg.Logging.CreditLogEnabled, cfg.Logging.CreditLogRetentionDays, cfg.Logging.CreditLogMaxMB))
 	logs := logStores{requests: requestLog, task: taskLog, system: systemLog, credit: creditLog, usage: rec}
+	var cfgMu sync.RWMutex
 
 	pn := panel.New(panel.Config{
+		Providers:   providerManager,
 		Pool:        p,
 		Usage:       rec,
 		Keys:        keys,
@@ -437,10 +468,19 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 		Proxies:    proxyReg,
 		ConfigPath: cfgPath,
 		LoadConfig: func() (any, error) {
+			cfgMu.RLock()
+			defer cfgMu.RUnlock()
 			return Load(cfgPath)
 		},
 		SaveConfig: func(raw []byte) ([]string, error) {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
 			return saveConfig(raw, cfgPath, live, p, up, sch, logs)
+		},
+		SaveUpdateChannel: func(channel string) error {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			return saveUpdateChannel(channel, cfgPath, live)
 		},
 	})
 	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
@@ -450,6 +490,7 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
 
 	h := server.NewHandler(server.Config{
+		Providers:    providerManager,
 		Pool:         p,
 		Upstream:     up,
 		APIKey:       cfg.APIKey,
@@ -474,6 +515,8 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	})
 	// 测活走 handler 的对话链路（面板单测、全部测活、定时测活都经 scheduler 调它）。
 	sch.SetLiveness(h.TestAccount)
+	pn.SetProviderLiveness(h.TestProviderAccount)
+	sch.SetProviderLiveness(h.RunProviderLivenessNow)
 
 	// 先占端口再起后台任务和停机协程：端口被占时直接返回，不先跑调度、不打停机日志。
 	if ln == nil {
@@ -486,6 +529,7 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	// 面板一键更新 / 退回走和停止信号同一条优雅停机路径，停完由 main 原地重启。
 	ctx, requestRestart := context.WithCancel(ctx)
 	defer requestRestart()
+	go up.MonitorSessionMemoryPressure(ctx)
 	var restarting atomic.Bool
 	upd.Restart = func() {
 		restarting.Store(true)
@@ -499,8 +543,35 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 
 	// 两个域的模型目录（含积分倍率表）启动先拉一遍，之后定时补拉、刷新（见 refreshModelCatalogs）。
 	// 异步执行：不阻塞监听启动。
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				flushProviderActivity()
+			}
+		}
+	}()
 	go refreshModelCatalogs(ctx, up, p)
 	go refreshEnterpriseCatalogs(ctx, up, p)
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			// Models 自己按 30 分钟缓存节流；新加账号下一轮补拉，不发推理请求。套 30s 超时防上游卡死长期占槽。
+			catCtx, catCancel := context.WithTimeout(ctx, 30*time.Second)
+			providerManager.Catalog(catCtx, nil)
+			catCancel()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -743,9 +814,9 @@ var renameConfig = os.Rename
 // saveConfig 面板保存配置：校验 → 落盘 → 热应用 → 返回需重启的字段列表。
 //
 // 热生效范围（设计取舍）：
-//   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints / pool.cross_realm / panel.update_check / model_routes / models.hidden → livecfg 快照
+//   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints / pool.cross_realm / panel.update_check / panel.update_channel / model_routes / models.hidden → livecfg 快照
 //   - features.sanitize_blacklist_fingerprints / upstream.model_optimization → upstream.Client 的 atomic 开关
-//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetMaxRPM/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor/SetRestrictionWave
+//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetMaxRPM/SetMaxTPM/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor/SetRestrictionWave
 //   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
 //   - logging.*（日志留存的开关、保留天数、容量上限）→ logStores.apply
 //
@@ -762,16 +833,26 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		return nil, fmt.Errorf("read current config: %w", err)
 	}
 	var cur, incoming map[string]any
-	if err := json.Unmarshal(oldRaw, &cur); err != nil {
+	if err := json.Unmarshal(oldRaw, &cur); err != nil || cur == nil {
 		cur = map[string]any{}
 	}
 	if err := json.Unmarshal(raw, &incoming); err != nil {
 		return nil, fmt.Errorf("parse submitted config: %w", err)
 	}
+	if incoming == nil {
+		return nil, errors.New("parse submitted config: expected JSON object")
+	}
 	merged := mergeConfigMaps(cur, incoming)
 
 	// 2) 校验（与启动同一套 Default+normalize），失败直接返回、不落盘。
-	newCfg, err := ParseConfig(mergedJSON(merged))
+	mergedRaw := mergedJSON(merged)
+	newCfg, err := ParseConfig(mergedRaw)
+	if err != nil {
+		return nil, err
+	}
+	// 运行期热应用保留未被本次 incoming 显式提交的 WB2A_* 环境变量覆盖，避免局部 POST 把
+	// WB2A_API_KEY 等环境变量冲回磁盘旧值或空值。
+	runtimeCfg, err := effectiveRuntimeConfig(mergedRaw, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -781,9 +862,78 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if err != nil {
 		return nil, fmt.Errorf("marshal config: %w", err)
 	}
+	if err := writeConfigFile(path, out); err != nil {
+		return nil, err
+	}
+
+	// 4) 热应用：能立即生效的字段全部应用，并列出仍需重启的字段。
+	live.Store(livecfg.Snapshot{
+		APIKey:               runtimeCfg.APIKey,
+		SoftCooldown:         runtimeCfg.SoftRateDur,
+		SanitizeFingerprints: runtimeCfg.Features.SanitizeBlacklistFingerprints,
+		RecordClientInfo:     runtimeCfg.Logging.RequestClientInfo,
+		CrossRealm:           string(runtimeCfg.Pool.CrossRealm),
+		UpdateCheck:          runtimeCfg.Panel.UpdateCheck,
+		UpdateChannel:        runtimeCfg.Panel.UpdateChannel,
+		ModelRoutes:          runtimeCfg.ModelRoutes,
+		HiddenModels:         livecfg.NormalizeHiddenModels(runtimeCfg.Models.Hidden),
+	})
+	up.SanitizeFingerprints.Store(runtimeCfg.Features.SanitizeBlacklistFingerprints)
+	up.ModelOptimization.Store(runtimeCfg.Upstream.ModelOptimization)
+	upstream.SetTLSMimic(runtimeCfg.Upstream.TLSFingerprint) // TLS 指纹伪装开关（atomic，新建连接起用）
+	p.SetBreaker(runtimeCfg.Pool.BreakerThreshold, runtimeCfg.BreakerCooldownDur, runtimeCfg.BreakerCooldownMaxD)
+	p.SetMaxInFlight(runtimeCfg.Pool.MaxInFlight)
+	p.SetMaxInFlightGlobal(runtimeCfg.Pool.MaxInFlightGlobal)
+	p.SetInFlightWait(runtimeCfg.InFlightWaitDur)
+	p.SetMaxRPM(runtimeCfg.Pool.MaxRPM)
+	p.SetMaxRPMGlobal(runtimeCfg.Pool.MaxRPMGlobal)
+	p.SetMaxTPM(runtimeCfg.Pool.MaxTPM)
+	p.SetMaxTPMGlobal(runtimeCfg.Pool.MaxTPMGlobal)
+	p.SetDegrade(runtimeCfg.Pool.DegradeThreshold, runtimeCfg.DegradeCooldownDur, runtimeCfg.DegradeCooldownMaxD)
+	p.SetSoftRateMax(runtimeCfg.SoftRateMaxDur)
+	p.SetCostExploreInterval(runtimeCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
+	p.SetCreditFloor(runtimeCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
+	p.SetRestrictionWave(runtimeCfg.Pool.RestrictionWaveThreshold, runtimeCfg.RestrictionWaveWindowDur, runtimeCfg.RestrictionWavePauseDur)
+	p.SetWeights(runtimeCfg.Pool.IdleWeightPerHour, runtimeCfg.Pool.IdleWeightMax)
+	p.SetPreferExpiring(runtimeCfg.Pool.PreferExpiring)
+	sch.SetExpiringSoonWindow(runtimeCfg.ExpiringSoonDur)
+	sch.Reconfigure(
+		runtimeCfg.Schedule.CheckinHours, runtimeCfg.Schedule.TravelHours,
+		runtimeCfg.Schedule.ActivityHours, runtimeCfg.Schedule.KeepaliveHours, runtimeCfg.Schedule.BlackcatHours,
+		runtimeCfg.Schedule.GrowthHours,
+		!runtimeCfg.Schedule.CheckinEnabled, !runtimeCfg.Schedule.TravelEnabled,
+		!runtimeCfg.Schedule.ActivityEnabled, !runtimeCfg.Schedule.KeepaliveEnabled, !runtimeCfg.Schedule.BlackcatEnabled,
+		!runtimeCfg.Schedule.GrowthEnabled)
+	sch.SetBalanceInterval(runtimeCfg.BalanceRefreshInterval)
+	sch.SetLivenessInterval(runtimeCfg.LivenessInterval)
+	sch.SetIncludeDisabledInTasks(runtimeCfg.Schedule.IncludeDisabledInTasks)
+	logs.apply(runtimeCfg)
+
+	return restartRequiredFields(newCfg), nil
+}
+
+// effectiveRuntimeConfig 构造热应用使用的生效配置：在磁盘合并结果上应用 WB2A_* 环境变量，
+// 再以本次显式提交的 incomingRaw 覆盖，确保未提交字段保留环境变量覆盖、已提交字段即时生效。
+func effectiveRuntimeConfig(mergedRaw, incomingRaw []byte) (*Config, error) {
+	c := Default()
+	if err := json.Unmarshal(mergedRaw, c); err != nil {
+		return nil, fmt.Errorf("parse merged config: %w", err)
+	}
+	applyEnv(c)
+	if err := json.Unmarshal(incomingRaw, c); err != nil {
+		return nil, fmt.Errorf("parse incoming config: %w", err)
+	}
+	if err := c.normalize(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// writeConfigFile 原子写回配置文件；单文件 Docker bind mount 触发 EBUSY 时降级原地覆盖。
+func writeConfigFile(path string, out []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return nil, fmt.Errorf("write config: %w", err)
+		return fmt.Errorf("write config: %w", err)
 	}
 	if err := renameConfig(tmp, path); err != nil {
 		// A single-file Docker bind mount cannot be renamed over its mount
@@ -791,12 +941,12 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		// atomic path for regular files, but update the mounted file in place
 		// for this specific deployment shape.
 		if !errors.Is(err, syscall.EBUSY) {
-			return nil, fmt.Errorf("replace config: %w", err)
+			return fmt.Errorf("replace config: %w", err)
 		}
 		f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
 			_ = os.Remove(tmp)
-			return nil, fmt.Errorf("replace config (bind mount fallback): %w", openErr)
+			return fmt.Errorf("replace config (bind mount fallback): %w", openErr)
 		}
 		_, writeErr := configFileWrite(f, out)
 		if writeErr == nil {
@@ -806,55 +956,47 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		// 写失败时保留 tmp（挂载文件已被 O_TRUNC 破坏，tmp 里是完整新内容，
 		// 可手工恢复）；写成功才清理。
 		if writeErr != nil {
-			return nil, fmt.Errorf("replace config (bind mount fallback, 完整新内容保留在 %s): %w", tmp, writeErr)
+			return fmt.Errorf("replace config (bind mount fallback, 完整新内容保留在 %s): %w", tmp, writeErr)
 		}
 		_ = os.Remove(tmp)
 		if closeErr != nil {
-			return nil, fmt.Errorf("replace config (bind mount fallback): %w", closeErr)
+			return fmt.Errorf("replace config (bind mount fallback): %w", closeErr)
 		}
 	}
+	return nil
+}
 
-	// 4) 热应用：能立即生效的字段全部应用，并列出仍需重启的字段。
-	live.Store(livecfg.Snapshot{
-		APIKey:               newCfg.APIKey,
-		SoftCooldown:         newCfg.SoftRateDur,
-		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,
-		RecordClientInfo:     newCfg.Logging.RequestClientInfo,
-		CrossRealm:           string(newCfg.Pool.CrossRealm),
-		UpdateCheck:          newCfg.Panel.UpdateCheck,
-		ModelRoutes:          newCfg.ModelRoutes,
-		HiddenModels:         livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
-	})
-	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
-	up.ModelOptimization.Store(newCfg.Upstream.ModelOptimization)
-	upstream.SetTLSMimic(newCfg.Upstream.TLSFingerprint) // TLS 指纹伪装开关（atomic，新建连接起用）
-	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
-	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
-	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
-	p.SetInFlightWait(newCfg.InFlightWaitDur)
-	p.SetMaxRPM(newCfg.Pool.MaxRPM)
-	p.SetMaxRPMGlobal(newCfg.Pool.MaxRPMGlobal)
-	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
-	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
-	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
-	p.SetCreditFloor(newCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
-	p.SetRestrictionWave(newCfg.Pool.RestrictionWaveThreshold, newCfg.RestrictionWaveWindowDur, newCfg.RestrictionWavePauseDur)
-	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
-	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
-	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
-	sch.Reconfigure(
-		newCfg.Schedule.CheckinHours, newCfg.Schedule.TravelHours,
-		newCfg.Schedule.ActivityHours, newCfg.Schedule.KeepaliveHours, newCfg.Schedule.BlackcatHours,
-		newCfg.Schedule.GrowthHours,
-		!newCfg.Schedule.CheckinEnabled, !newCfg.Schedule.TravelEnabled,
-		!newCfg.Schedule.ActivityEnabled, !newCfg.Schedule.KeepaliveEnabled, !newCfg.Schedule.BlackcatEnabled,
-		!newCfg.Schedule.GrowthEnabled)
-	sch.SetBalanceInterval(newCfg.BalanceRefreshInterval)
-	sch.SetLivenessInterval(newCfg.LivenessInterval)
-	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
-	logs.apply(newCfg)
-
-	return restartRequiredFields(newCfg), nil
+// saveUpdateChannel 轻量切换 panel.update_channel：只写回该键并仅更新 live 快照里的 UpdateChannel，
+// 不触发全量池/排程/日志清理，也不改动受 WB2A_* 环境变量覆盖的其他运行期字段。
+func saveUpdateChannel(channel, path string, live *livecfg.Holder) error {
+	if channel != livecfg.UpdateChannelStable && channel != livecfg.UpdateChannelPrerelease {
+		return fmt.Errorf("panel.update_channel 只能是 stable、prerelease，不认 %q", channel)
+	}
+	oldRaw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read current config: %w", err)
+	}
+	var cur map[string]any
+	if err := json.Unmarshal(oldRaw, &cur); err != nil || cur == nil {
+		cur = map[string]any{}
+	}
+	merged := mergeConfigMaps(cur, map[string]any{"panel": map[string]any{"update_channel": channel}})
+	if _, err := ParseConfig(mergedJSON(merged)); err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	if err := writeConfigFile(path, out); err != nil {
+		return err
+	}
+	if live != nil {
+		snap := live.Load()
+		snap.UpdateChannel = channel
+		live.Store(snap)
+	}
+	return nil
 }
 
 // logStores 日志留存要热改的几样：请求记录归档、任务日志、系统日志、积分获取流水、用量统计。零值什么都不改。

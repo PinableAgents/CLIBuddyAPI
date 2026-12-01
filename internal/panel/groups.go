@@ -38,6 +38,11 @@ func (p *Panel) groupsList(w http.ResponseWriter, _ *http.Request) {
 	groups := p.cfg.Pool.Groups()
 	out := make([]groupView, 0, len(groups))
 	for _, g := range groups {
+		for _, account := range p.cfg.Providers.List() {
+			if slices.Contains(account.Groups, g.ID) {
+				g.Accounts++
+			}
+		}
 		out = append(out, groupView{GroupView: g, Keys: p.keysUsingGroup(g.ID)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": out})
@@ -76,12 +81,20 @@ func (p *Panel) groupUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// groupDelete POST /panel/api/groups/{id}/delete：删分组，组里的号退出这个组。还有密钥限定了它时回 409，
-// 免得那些密钥变成不限、什么号都能用。
+// groupDelete POST /panel/api/groups/{id}/delete：删分组，组里的号（含 Trae/Qoder 平台账号）同步退出这个组。
+// 还有密钥限定了它时回 409，免得那些密钥变成不限、什么号都能用。
 func (p *Panel) groupDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if keys := p.keysUsingGroup(id); len(keys) > 0 {
 		writeErr(w, http.StatusConflict, "这些密钥限定了这个分组，先在密钥里去掉它："+strings.Join(keys, "、"))
+		return
+	}
+	if !p.cfg.Pool.HasGroup(id) {
+		writeErr(w, http.StatusNotFound, pool.ErrGroupNotFound.Error())
+		return
+	}
+	if err := p.cfg.Providers.RemoveGroup(id); err != nil {
+		writeErr(w, http.StatusInternalServerError, "清理平台账号分组失败："+err.Error())
 		return
 	}
 	if err := p.cfg.Pool.DeleteGroup(id); err != nil {

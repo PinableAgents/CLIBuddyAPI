@@ -67,6 +67,17 @@ describe('配置表单', () => {
     expect(body.pool.cross_realm).toBe('cn_first')
   })
 
+  it('更新通道是二选一：位于服务标签页、热生效、原样回填并提交', () => {
+    expect(tabOfField('update_channel')).toBe('service')
+    expect(field('update_channel').kind).toBe('select')
+    expect(field('update_channel').restart).toBeFalsy()
+    expect(field('update_channel').options!.map((o) => o.id)).toEqual(['stable', 'prerelease'])
+    const form = toForm({ panel: { update_channel: 'prerelease' } })
+    expect(form.update_channel).toBe('prerelease')
+    const body = fromForm(form) as Record<string, Record<string, unknown>>
+    expect(body.panel.update_channel).toBe('prerelease')
+  })
+
   it('时长、时点、数字校验', () => {
     expect(validateField(field('soft_rate'), '1h30m')).toBeNull()
     expect(validateField(field('soft_rate'), '30 分钟')).not.toBeNull()
@@ -102,5 +113,23 @@ describe('配置表单', () => {
     const a = toForm({ listen: ':7863' })
     expect(changedFields(a, { ...a, listen: ' :7863 ' })).toEqual([])
     expect(changedFields(a, { ...a, listen: ':8000', prefer_expiring: true })).toEqual(['listen', 'prefer_expiring'])
+  })
+
+  it('每号每分钟 Token 上限（max_tpm / max_tpm_global）：在账号池标签页、热生效、支持 0 不限并拦截负值', () => {
+    expect(tabOfField('max_tpm')).toBe('pool')
+    expect(tabOfField('max_tpm_global')).toBe('pool')
+    expect(field('max_tpm').path).toEqual(['pool', 'max_tpm'])
+    expect(field('max_tpm_global').path).toEqual(['pool', 'max_tpm_global'])
+    expect(field('max_tpm').restart).toBeFalsy()
+    expect(field('max_tpm_global').restart).toBeFalsy()
+    expect(validateField(field('max_tpm'), '0')).toBeNull()
+    expect(validateField(field('max_tpm'), '200000')).toBeNull()
+    expect(validateField(field('max_tpm'), '-1')).not.toBeNull()
+    expect(validateField(field('max_tpm_global'), '-10')).not.toBeNull()
+    const form = toForm({ pool: { max_tpm: 120000, max_tpm_global: 60000 } })
+    expect(form.max_tpm).toBe('120000')
+    expect(form.max_tpm_global).toBe('60000')
+    const body = fromForm(form) as { pool: Record<string, unknown> }
+    expect(body.pool).toMatchObject({ max_tpm: 120000, max_tpm_global: 60000 })
   })
 })
