@@ -1,0 +1,146 @@
+name: Publish verified CLIBuddyAPI runtime assets
+on:
+  push:
+    branches: [qa/publish-verified-clibuddy-c916d7fc]
+    paths: [.github/workflows/publish-verified-clibuddy-c916d7fc.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: publish-verified-clibuddy-c916d7fc
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'PinableAgents/CLIBuddyAPI' && github.ref == 'refs/heads/qa/publish-verified-clibuddy-c916d7fc' && github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: PinableAgents/CLIBuddyAPI
+      PYTHONPATH: scripts/pinable
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c916d7fc5443d3406241e64c7a64c3d8348274b5
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify original hosted artifact identities and quality
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          from publish_runtime import api
+          repo = os.environ["GITHUB_REPOSITORY"]
+          source = "c916d7fc5443d3406241e64c7a64c3d8348274b5"
+          rid=48571311287
+          run=api(f"repos/{repo}/actions/runs/{rid}")
+          assert run["head_sha"]==source and run["head_branch"]=="main" and run["status"]=="completed" and run["conclusion"]=="cancelled"
+          jobs=api(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100")["jobs"]
+          required={"web","quality","Package linux/amd64","Package linux/arm64","Package windows/amd64","Package windows/arm64","Package darwin/amd64"}
+          assert required <= {r["name"] for r in jobs if r["conclusion"]=="success"}
+          expected={
+          16417766050:("pinable-runtime-linux-amd64","f7e0260a1ee726038b2dfd930dbd70c73e8859376bbc4e20bdcbbb5ac0e3ea75"),
+          16417837324:("pinable-runtime-linux-arm64","e1770944d3e703bc929332c58d7277f7f40d918a726c48d5c971a1f0ec88c369"),
+          16418275341:("pinable-runtime-windows-amd64","473a86ff14ce957c9818cd109bb18b599739e0b350919396bcdf5c9160bdf72b"),
+          16418720141:("pinable-runtime-windows-arm64","eb2650c47f5ae9b731522c774744404ed871f19346d57eb464cd48fb1c9ab7d2"),
+          16417139744:("pinable-runtime-darwin-amd64","84d704175ee541ff26de51807cbe14d9279ff49eaf9484d8601a95547cc4f10b"),
+          }
+          for artifact_id,(name,digest) in expected.items():
+              a=api(f"repos/{repo}/actions/artifacts/{artifact_id}")
+              assert a["name"]==name and a["digest"]=="sha256:"+digest and not a["expired"]
+              assert a["workflow_run"]["id"]==rid and a["workflow_run"]["head_sha"]==source
+          print("Confirmed five exact immutable hosted artifacts and Linux quality.")
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pinable-runtime-*
+          run-id: 48571311287
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/runtime-input
+      - name: Reassemble six native packages, verify existing draft and publish
+        shell: bash
+        env:
+          STAGE_SHA256: '{"transfer-clibuddy-arm64-manifest.json":"713d294873fed746da3395cfc432fd0aed326d6b89ebb1a937088ac023e1a8ac","transfer-clibuddy-arm64-part-aa":"84263500d46b17ca6c4a055b37ed0c4e4c0dc1ce92823c35e2b0813b4c7a04d6","transfer-clibuddy-arm64-part-ab":"c1bb207d946ea992c786df81ebe266409fc3f3d54d94e11fe52ca7b986c6d7a7","transfer-clibuddy-arm64-part-ac":"d3f8ed6604a706e9beb1d9223a8b9fcd7cec0eafd2c9d2d61f1637e21ef1d75d","transfer-clibuddy-arm64-part-ad":"9c364f4ddefc6171ff792dedb96b2a7fbe6ac02108c5a95de3f7d5bb47b6dfc5","transfer-clibuddy-arm64-part-ae":"f5a26cadab68764b2634efb084e56dabcb008328ab2508c59c6bb98ef4e4c746","transfer-clibuddy-arm64-part-af":"a01857a7352bdd2199b32fd48442009abd9ed64b35eae98e56e0377c3908bb8f","transfer-clibuddy-arm64-part-ag":"b066b14c5bf36df84f3fff13c4c96fa96d23ef731238c3e71eeaafc7c1809aa1","transfer-clibuddy-arm64-part-ah":"b795694f0e2d69572e8a3cfd07ae05a97e7bcbb4d6dedbc2b0e1ec132457dd7e","transfer-clibuddy-arm64-part-ai":"8bbf7e3ee2256c4d1c45d7d3fef640f636600d645c666084dca21b2e5c484280","transfer-clibuddy-arm64-part-aj":"c492cf37827c2b1f34a8ccb495205a0f6c233528e35c6056d887c4d93da3ae21","transfer-clibuddy-arm64-smoke-report.json":"1547a53bf800e4e429af56b2cd9f5e248bfab0b41e1613ea8bcdd0cc3252f6d4"}'
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, subprocess
+          import runtime
+          from publish_runtime import api, validate
+          repo = "PinableAgents/CLIBuddyAPI"
+          commit = "c916d7fc5443d3406241e64c7a64c3d8348274b5"
+          tag = "pinable-runtime-20261210144333-c916d7fc5443"
+          rid = 476842976
+          run = 48571311287
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          source = tmp/"runtime-input"
+          arm_dir = source/"pinable-runtime-darwin-arm64"
+          arm_dir.mkdir()
+          release_endpoint = f"repos/{repo}/releases/{rid}"
+          assets_endpoint = release_endpoint+"/assets?per_page=100"
+          release = api(release_endpoint)
+          assert release["draft"] is True and release["tag_name"] == tag
+          main = f"repos/{repo}/git/ref/heads/main"
+          ref = f"repos/{repo}/git/ref/tags/{tag}"
+          assert api(main)["object"]["sha"] == commit and api(ref)["object"]["sha"] == commit
+          stage_expected = json.loads(os.environ["STAGE_SHA256"])
+          remote_assets = api(assets_endpoint)
+          staged = {r["name"]:r for r in remote_assets if r["name"].startswith("transfer-clibuddy-arm64-")}
+          assert set(staged) == set(stage_expected)
+          scratch = tmp/"reconstructed-parts"
+          scratch.mkdir()
+          for n,x in staged.items():
+              assert pathlib.Path(n).name == n and x["state"] == "uploaded"
+              assert x["digest"] == "sha256:"+stage_expected[n]
+              with (scratch/n).open("wb") as f:
+                  subprocess.run(["gh","api","-H","Accept: application/octet-stream",f"repos/{repo}/releases/assets/{x['id']}"],stdout=f,check=True)
+              assert runtime.digest((scratch/n).read_bytes()) == stage_expected[n]
+          arm_archive = "CLIBuddyAPI_pinable_20261210144333-c916d7fc5443_darwin_arm64.tar.gz"
+          with (arm_dir/arm_archive).open("wb") as out:
+              for n in sorted(n for n in staged if n.startswith("transfer-clibuddy-arm64-part-")):
+                  out.write((scratch/n).read_bytes())
+          assert runtime.digest((arm_dir/arm_archive).read_bytes())=="5dcc285061b3418517066db260a60a35e4dd1e9170b59339b06d3064a5f3f868"
+          (arm_dir/(arm_archive+".manifest.json")).write_bytes((scratch/"transfer-clibuddy-arm64-manifest.json").read_bytes())
+          (arm_dir/"smoke-report.json").write_bytes((scratch/"transfer-clibuddy-arm64-smoke-report.json").read_bytes())
+          ready = tmp/"release-ready"
+          index = runtime.index(source, ready, commit)
+          native = [json.loads(p.read_text()) for p in sorted(source.rglob("smoke-report.json"))]
+          (ready/"validation.json").write_text(json.dumps({"source_commit":commit,"quality":"passed","native_smoke":native,"original_actions_run":run,"macos_arm64_validation":"native Apple Silicon machine, original CI Web distribution, Go 1.26.0"},indent=2)+"\n")
+          with (ready/"SHA256SUMS").open("a") as sums:
+              sums.write(runtime.digest((ready/"validation.json").read_bytes())+"  validation.json\n")
+          index, files = validate(ready, commit)
+          assert len(files)==15 and {m["build"]["go_version"] for m in index["targets"]} == {"go1.26.0"}
+          existing = [r for r in remote_assets if r["name"] not in stage_expected]
+          assert all(r["name"] in files for r in existing)
+          def remove(x):
+              subprocess.run(["gh","api","--method","DELETE",f"repos/{repo}/releases/assets/{x['id']}"],check=True)
+          uploaded = set()
+          for r in existing:
+              artifact = ready/r["name"]
+              if r["state"]=="starter":
+                  remove(r)
+              else:
+                  assert r["state"]=="uploaded" and r["digest"]=="sha256:"+runtime.digest(artifact.read_bytes()) and r["size"]==artifact.stat().st_size
+                  uploaded.add(r["name"])
+          missing = [str(ready/name) for name in files if name not in uploaded]
+          if missing:
+              subprocess.run(["gh","release","upload",tag,"-R",repo,*missing],check=True)
+          for x in staged.values(): remove(x)
+          assets = api(assets_endpoint)
+          assert len(assets)==len(files) and {a["name"] for a in assets}==set(files)
+          for a in assets:
+              p=ready/a["name"]
+              assert a["state"]=="uploaded" and a["size"]==p.stat().st_size and a["digest"]=="sha256:"+runtime.digest(p.read_bytes())
+          assert api(main)["object"]["sha"]==commit and api(ref)["object"]["sha"]==commit
+          pub=api(release_endpoint,{"draft":False,"prerelease":False,"make_latest":"false"},method="PATCH")
+          assert not pub["draft"] and not pub["prerelease"] and pub["tag_name"]==tag
+          ver=api(f"repos/{repo}/releases/tags/{tag}")
+          assert ver["id"]==rid and not ver["draft"] and not ver["prerelease"] and len(ver["assets"])==15
+          print("PUBLISHED="+ver["html_url"], flush=True)
+          print("FILES="+str(len(ver["assets"])), flush=True)
+          PY
