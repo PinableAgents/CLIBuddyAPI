@@ -1,0 +1,66 @@
+name: Finish verified CLIBuddyAPI runtime
+on:
+  push:
+    branches: [qa/clibuddy-finish-macos26-c916d7fc]
+    paths: [.github/workflows/clibuddy-finish-macos26.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: clibuddy-c916d7fc-finish
+  cancel-in-progress: false
+env:
+  SOURCE_SHA: c916d7fc5443d3406241e64c7a64c3d8348274b5
+  BUILD_RUN: '48571311287'
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  arm:
+    if: github.repository == 'PinableAgents/CLIBuddyAPI' && github.ref == 'refs/heads/qa/clibuddy-finish-macos26-c916d7fc'
+    runs-on: macos-26
+    name: Package macOS ARM64 natively
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify original CI Web distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/16418265113 | jq -e --arg source "$SOURCE_SHA" '(.name == "pinable-panel-dist") and (.expired == false) and (.workflow_run.id == 48571311287) and (.workflow_run.head_sha == $source) and (.digest == "sha256:9fb5b9326b4f13ba50521c4350e0bee0fa7c00ade7c5efb28a0dd5d46e83819d")'
+          gh api repos/$GITHUB_REPOSITORY/actions/jobs/149239785355 | jq -e --arg source "$SOURCE_SHA" '(.name == "web") and (.conclusion == "success") and (.run_id == 48571311287) and (.head_sha == $source)'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pinable-panel-dist
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+          path: internal/panel/dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify ARM64, package and run native smoke
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          ARTIFACT_DIR: ${{ runner.temp }}/pinable-runtime-darwin-arm64
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(go version)" = 'go version go1.26.0 darwin/arm64'
+          python -m unittest discover -s scripts/pinable -p 'test_*runtime.py' -v
+          go test ./cmd/server ./internal/selfupdate -run 'Test.*(Hosted|RuntimeInfo|Parent|ProcessAlive|Version)' -count=1
+          python scripts/pinable/runtime.py build --target darwin/arm64 --output "$ARTIFACT_DIR"
+          python scripts/pinable/smoke_runtime.py --artifact-dir "$ARTIFACT_DIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinable-runtime-darwin-arm64
+          path: ${{ runner.temp }}/pinable-runtime-darwin-arm64/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
